@@ -1,0 +1,4 @@
+Azure365Addict blog automation - GitHub connection check
+
+Direct branch creation and file creation verified on 2026-12-04.
+This file is only a connection test. The main branch is unchanged.
