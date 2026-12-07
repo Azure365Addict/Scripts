@@ -52,8 +52,20 @@ function global:Invoke-MgGraphRequest {
         }
     }
     if ($Uri -like '*beta/auditLogs/signIns*') {
+        if ($Uri -notlike '*page=2') {
+            # Reproduce the server rejection from the first tenant pilot, rather
+            # than letting the fake Graph accept every possible query string.
+            $query = [uri]::UnescapeDataString(([uri]$Uri).Query)
+            if ($query.Contains('$select=') -or $query -match 'isInteractive\s+eq') {
+                throw 'Unsupported Query: use the documented time-range request without projection or an isInteractive filter.'
+            }
+            Assert ($query -match '\$filter=createdDateTime ge \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z and createdDateTime le \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z(?:&|$)') 'Date-bounded sign-in request'
+        }
         if ($Uri -like '*page=2') {
+            $nonInteractive = Test-SignIn 'event7' 'voice-used' @((Test-Step 'SMS'))
+            $nonInteractive.isInteractive = $false
             return [pscustomobject]@{ value=@(
+                $nonInteractive,
                 (Test-SignIn 'event4' 'outside' @((Test-Step 'SMS'))),
                 (Test-SignIn 'event5' 'unknown' @()),
                 (Test-SignIn 'event6' '' @((Test-Step 'SMS')))
@@ -93,7 +105,8 @@ try {
     Assert (($csv | Where-Object UserId -eq 'outside').ReviewPriority -eq 'Review_MissingRegistrationRecord') 'Missing registration row is explicit'
     Assert ($summary.ObservedPhoneUsers -eq 3) 'Three users have observed phone steps'
     Assert ($summary.RecordsWithoutAuthenticationDetails -eq 1 -and $summary.RecordsWithoutUserId -eq 1) 'Coverage gaps counted'
-    Write-Output 'PASS: beta opt-in, usage pagination, failed/token steps, joins, review priorities and coverage'
+    Assert ($summary.NonInteractiveRecordsSkipped -eq 1 -and $summary.SignInRecordsProcessed -eq 6) 'Non-interactive results excluded defensively'
+    Write-Output 'PASS: supported query regression, beta opt-in, pagination, interactive-only usage, joins and coverage'
 
     $global:SmsVoiceTest.Mode='Empty'
     $empty = & $report -UseExistingConnection -OutputDirectory $output
