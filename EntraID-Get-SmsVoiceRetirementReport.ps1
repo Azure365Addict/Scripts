@@ -24,7 +24,7 @@ interactive authentication uses process-scoped context and AuditLog.Read.All.
 .EXAMPLE
 .\EntraID-Get-SmsVoiceRetirementReport.ps1 -IncludeSignIns -Days 7
 .NOTES
-Version: 1.1.0. Retirement guidance reviewed 2026-12-07.
+Version: 1.1.1. Retirement guidance reviewed 2026-12-07.
 Tested with simulated Graph responses; validate against a pilot tenant before use.
 No policy, group, user or authentication-method changes are made.
 Output files are created directly in the current working directory. Sign-ins
@@ -72,10 +72,14 @@ function Get-ReportGraphPage([string]$Uri, [string]$Activity = 'Registration inv
     try {
     Set-MgRequestContext -ClientTimeout 60 -MaxRetry 1 -RetryDelay 3 -RetriesTimeLimit 30 | Out-Null
     while ($Uri) {
-        $address = [uri]$Uri
-        if ($address.Scheme -ne 'https' -or $address.Host -ne 'graph.microsoft.com' -or $address.UserInfo) {
+        $address = $null
+        if (-not [uri]::TryCreate($Uri, [UriKind]::Absolute, [ref]$address) -or $address.Scheme -ne 'https' -or $address.Host -ne 'graph.microsoft.com' -or $address.UserInfo) {
             throw 'Unexpected Graph pagination host. Stopped before sending another request.'
         }
+        # SDK 2.41.x rewrites its session environment for absolute request URLs.
+        # Rebuilding its HTTP client can then fail with Invalid URI. Keep the
+        # absolute host validation above, but pass a relative URI to the SDK.
+        $sdkRequestUri = [uri]::new($address.PathAndQuery, [UriKind]::Relative)
         if ($seen.ContainsKey($Uri)) { throw 'Repeated Graph nextLink. Report stopped.' }
         $seen[$Uri] = $true
         $pageNumber++
@@ -84,7 +88,7 @@ function Get-ReportGraphPage([string]$Uri, [string]$Activity = 'Registration inv
         Write-Host ('[{0}] {1} - requesting page (timeout 60s, at most one retry)...' -f (Get-Date -Format 'HH:mm:ss'), $status)
         $timer = [Diagnostics.Stopwatch]::StartNew()
         try {
-            $page = Invoke-MgGraphRequest -Method GET -Uri $Uri -OutputType PSObject -ErrorAction Stop
+            $page = Invoke-MgGraphRequest -Method GET -Uri $sdkRequestUri -OutputType PSObject -ErrorAction Stop
         } catch {
             throw "Graph request failed in $Activity, page $pageNumber. No completed report was exported. $($_.Exception.Message)"
         } finally { $timer.Stop() }
@@ -118,7 +122,7 @@ $module = Get-Module -ListAvailable Microsoft.Graph.Authentication | Select-Obje
 if (-not $module) { throw 'Install the prerequisite first: Install-Module Microsoft.Graph.Authentication -Scope CurrentUser' }
 Import-Module Microsoft.Graph.Authentication -ErrorAction Stop
 if (-not $UseExistingConnection) {
-    Connect-MgGraph -Scopes 'AuditLog.Read.All' -ContextScope Process -NoWelcome -ErrorAction Stop | Out-Null
+    Connect-MgGraph -Scopes 'AuditLog.Read.All' -Environment Global -ContextScope Process -NoWelcome -ErrorAction Stop | Out-Null
 }
 $context = Get-MgContext
 if (-not $context -or $context.AuthType -ne 'Delegated' -or $context.Environment -ne 'Global') {
@@ -258,7 +262,7 @@ $rows = @(
 ) | Sort-Object ReviewPriority, UserPrincipalName
 $rows = @($rows | Where-Object { $null -ne $_ })
 $summary = [ordered]@{
-    ScriptVersion = '1.1.0'; GeneratedUtc = $snapshot.ToString('o')
+    ScriptVersion = '1.1.1'; GeneratedUtc = $snapshot.ToString('o')
     RegistrationApi = 'v1.0'; SignInApi = $(if ($IncludeSignIns) { 'beta' } else { 'NotRequested' })
     UsageCoverage = $usageStatus; RequestedWindowStartUtc = $windowStart; RequestedWindowEndUtc = $windowEnd
     RegistrationUsers = $users.Count; OutputUsers = $rows.Count
