@@ -20,13 +20,17 @@ Requested lookback, 1-30 days. Retention and ingestion delay can reduce coverage
 Reuse an existing delegated Graph connection in the Global cloud. Otherwise,
 interactive authentication uses process-scoped context and AuditLog.Read.All.
 .EXAMPLE
-.\EntraID-Get-SmsVoiceRetirementReport.ps1 -OutputDirectory .\PrivateReports
+.\EntraID-Get-SmsVoiceRetirementReport.ps1
 .EXAMPLE
-.\EntraID-Get-SmsVoiceRetirementReport.ps1 -IncludeSignIns -Days 7 -OutputDirectory .\PrivateReports
+.\EntraID-Get-SmsVoiceRetirementReport.ps1 -IncludeSignIns -Days 7
 .NOTES
-Version: 1.0.1. Retirement guidance reviewed 2026-12-07.
+Version: 1.1.0. Retirement guidance reviewed 2026-12-07.
 Tested with simulated Graph responses; validate against a pilot tenant before use.
 No policy, group, user or authentication-method changes are made.
+Output files are created directly in the current working directory. Sign-ins
+are read in six-hour windows, 100 records per page, with visible progress.
+Each request has a 60-second timeout and at most one SDK retry. The previous
+Graph request settings are restored after collection, including on failure.
 .LINK
 https://learn.microsoft.com/entra/identity/authentication/concept-sms-voice-retirement
 .LINK
@@ -36,7 +40,6 @@ https://learn.microsoft.com/graph/api/resources/signin?view=graph-rest-beta
 #>
 [CmdletBinding()]
 param(
-    [string]$OutputDirectory = (Join-Path $PWD 'PrivateReports'),
     [switch]$IncludeSignIns,
     [ValidateRange(1,30)][int]$Days = 7,
     [switch]$UseExistingConnection
@@ -55,8 +58,19 @@ function Get-ReportProperty($Object, [string]$Name, $Default = $null) {
     return $property.Value
 }
 
-function Get-ReportGraphPage([string]$Uri) {
+function Get-ReportGraphPage([string]$Uri, [string]$Activity = 'Registration inventory') {
     $seen = @{}
+    $pageNumber = 0
+    $received = 0
+    $previous = Get-MgRequestContext
+    $restore = @{
+        ClientTimeout = [int]([timespan]$previous.ClientTimeout).TotalSeconds
+        RetryDelay = [int]$previous.RetryDelay
+        MaxRetry = [int]$previous.MaxRetry
+        RetriesTimeLimit = [int]([timespan]$previous.RetriesTimeLimit).TotalSeconds
+    }
+    try {
+    Set-MgRequestContext -ClientTimeout 60 -MaxRetry 1 -RetryDelay 3 -RetriesTimeLimit 30 | Out-Null
     while ($Uri) {
         $address = [uri]$Uri
         if ($address.Scheme -ne 'https' -or $address.Host -ne 'graph.microsoft.com' -or $address.UserInfo) {
@@ -64,12 +78,27 @@ function Get-ReportGraphPage([string]$Uri) {
         }
         if ($seen.ContainsKey($Uri)) { throw 'Repeated Graph nextLink. Report stopped.' }
         $seen[$Uri] = $true
-        # SDK handles transient throttling. Unrecovered errors terminate the report.
-        $page = Invoke-MgGraphRequest -Method GET -Uri $Uri -OutputType PSObject -ErrorAction Stop
+        $pageNumber++
+        $status = "$Activity | page $pageNumber | $received records received"
+        Write-Progress -Id 1 -Activity 'SMS/Voice report: reading Graph' -Status $status
+        Write-Host ('[{0}] {1} - requesting page (timeout 60s, at most one retry)...' -f (Get-Date -Format 'HH:mm:ss'), $status)
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        try {
+            $page = Invoke-MgGraphRequest -Method GET -Uri $Uri -OutputType PSObject -ErrorAction Stop
+        } catch {
+            throw "Graph request failed in $Activity, page $pageNumber. No completed report was exported. $($_.Exception.Message)"
+        } finally { $timer.Stop() }
         $hasCollection = if ($page -is [Collections.IDictionary]) { $page.Contains('value') } else { $null -ne $page.PSObject.Properties['value'] }
         if (-not $hasCollection -or $null -eq $page.value) { throw 'Graph response contains no collection. No completed report was written.' }
-        foreach ($record in @(Get-ReportProperty $page 'value')) { $record }
+        $records = @(Get-ReportProperty $page 'value')
+        $received += $records.Count
+        Write-Host ('[{0}] Page {1}: {2} records in {3:N1}s; total {4}.' -f (Get-Date -Format 'HH:mm:ss'), $pageNumber, $records.Count, $timer.Elapsed.TotalSeconds, $received)
+        foreach ($record in $records) { $record }
         $Uri = [string](Get-ReportProperty $page '@odata.nextLink' '')
+    }
+    } finally {
+        Set-MgRequestContext @restore | Out-Null
+        Write-Progress -Id 1 -Activity 'SMS/Voice report: reading Graph' -Completed
     }
 }
 
@@ -100,22 +129,37 @@ if (@($context.Scopes) -notcontains 'AuditLog.Read.All') { throw 'The connection
 $snapshot = [DateTimeOffset]::UtcNow
 $windowEnd = $snapshot.ToString('yyyy-MM-ddTHH:mm:ssZ')
 $windowStart = $snapshot.AddDays(-$Days).ToString('yyyy-MM-ddTHH:mm:ssZ')
+Write-Host '[1/3] Reading authentication method registrations...'
 $users = @(Get-ReportGraphPage 'https://graph.microsoft.com/v1.0/reports/authenticationMethods/userRegistrationDetails')
+Write-Host ('Registration inventory complete: {0} users.' -f $users.Count)
 $usage = @{}
 $processedSignIns = 0
 $missingDetails = 0
 $missingUserId = 0
 $nonInteractiveSkipped = 0
+$duplicatesSkipped = 0
+$seenEventIds = New-Object 'Collections.Generic.HashSet[string]'
 $usageStatus = 'NotRequested'
 if ($IncludeSignIns) {
     Write-Warning 'Sign-in authentication details use Microsoft Graph BETA. They can change and are not a production-stable API contract.'
     # Use the documented date-range request. The endpoint returns interactive
     # sign-ins by default; do not combine this with $select/isInteractive filters.
     # Full responses stay in memory; only the declared CSV fields are exported.
-    $filter = "createdDateTime ge $windowStart and createdDateTime le $windowEnd"
-    $uri = 'https://graph.microsoft.com/beta/auditLogs/signIns?$filter=' + [uri]::EscapeDataString($filter) + '&$top=1000'
-    Get-ReportGraphPage $uri | ForEach-Object {
+    $windowCount = $Days * 4
+    Write-Host ("[2/3] Reading $Days days of sign-ins in $windowCount six-hour windows. This can take time in a busy tenant; Ctrl+C cancels the run.")
+    for ($windowIndex = 0; $windowIndex -lt $windowCount; $windowIndex++) {
+    $to = $snapshot.AddHours(-6 * $windowIndex).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $from = $snapshot.AddHours(-6 * ($windowIndex + 1)).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    # Inclusive bounds use only documented ge/le operators. De-duplicate IDs at
+    # boundaries (and across pages) before counting authentication steps.
+    $filter = "createdDateTime ge $from and createdDateTime le $to"
+    $uri = 'https://graph.microsoft.com/beta/auditLogs/signIns?$filter=' + [uri]::EscapeDataString($filter) + '&$top=100'
+    $activity = 'Usage window {0}/{1}: {2} to {3} UTC' -f ($windowIndex + 1), $windowCount, $from, $to
+    Get-ReportGraphPage $uri $activity | ForEach-Object {
         $event = $_
+        $eventId = [string](Get-ReportProperty $event 'id' '')
+        if (-not $eventId) { throw 'Sign-in record has no ID; cannot de-duplicate the collection safely. No report was exported.' }
+        if (-not $seenEventIds.Add($eventId)) { $duplicatesSkipped++; return }
         if ((Get-ReportProperty $event 'isInteractive') -eq $false) {
             $nonInteractiveSkipped++
             return # Skip this ForEach-Object input record, not the remaining pages.
@@ -152,6 +196,8 @@ if ($IncludeSignIns) {
                 }
             }
         }
+    }
+    Write-Host ('Window complete. Unique interactive records processed: {0}; users with successful phone steps: {1}.' -f $processedSignIns, $usage.Count)
     }
     $usageStatus = 'QueriedAvailableInteractiveLogs_Beta'
 }
@@ -212,7 +258,7 @@ $rows = @(
 ) | Sort-Object ReviewPriority, UserPrincipalName
 $rows = @($rows | Where-Object { $null -ne $_ })
 $summary = [ordered]@{
-    ScriptVersion = '1.0.1'; GeneratedUtc = $snapshot.ToString('o')
+    ScriptVersion = '1.1.0'; GeneratedUtc = $snapshot.ToString('o')
     RegistrationApi = 'v1.0'; SignInApi = $(if ($IncludeSignIns) { 'beta' } else { 'NotRequested' })
     UsageCoverage = $usageStatus; RequestedWindowStartUtc = $windowStart; RequestedWindowEndUtc = $windowEnd
     RegistrationUsers = $users.Count; OutputUsers = $rows.Count
@@ -221,18 +267,21 @@ $summary = [ordered]@{
     ObservedPhoneUsers = $(if ($IncludeSignIns) { @($rows | Where-Object { $_.Evidence -eq 'ObservedPhoneStep' }).Count } else { $null })
     SignInRecordsProcessed = $processedSignIns; RecordsWithoutAuthenticationDetails = $missingDetails; RecordsWithoutUserId = $missingUserId
     NonInteractiveRecordsSkipped = $nonInteractiveSkipped
+    DuplicateSignInRecordsSkipped = $duplicatesSkipped
+    RequestTimeoutSeconds = 60; MaximumSdkRetries = 1; SignInPageSize = 100; SignInWindowHours = 6
     Scope = 'Public cloud, available enabled-user registration records and optional interactive sign-in steps. No effective policy, role-exception, SSPR, provider or CA analysis.'
     Limitations = 'No phone signal is not proof of readiness. Passwordless capability is not proof of phishing resistance. Disabled/deleted users can be missing. Retention and reporting delay apply. No per-user retirement deadline is calculated.'
     Validation = 'Tested with synthetic responses only; tenant validation required.'
 }
 
 # Write only after every requested Graph page has been retrieved successfully.
-$folder = Join-Path ([IO.Path]::GetFullPath($OutputDirectory)) ('SmsVoice-' + $snapshot.ToString('yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8))
-[void][IO.Directory]::CreateDirectory($folder)
-$csvPath = Join-Path $folder 'Users.csv'
+Write-Host '[3/3] Writing report files in the current working directory...'
+$folder = (Get-Location).ProviderPath
+$prefix = 'SmsVoice-' + $snapshot.ToString('yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8)
+$csvPath = Join-Path $folder ($prefix + '-Users.csv')
 if ($rows.Count) { $rows | Export-Csv -LiteralPath $csvPath -NoTypeInformation -Encoding UTF8 }
 else { [IO.File]::WriteAllText($csvPath, '"ReviewPriority","UserId","UserPrincipalName"' + [Environment]::NewLine, (New-Object Text.UTF8Encoding($true))) }
-$jsonPath = Join-Path $folder 'Summary.json'
+$jsonPath = Join-Path $folder ($prefix + '-Summary.json')
 [IO.File]::WriteAllText($jsonPath, ($summary | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))
 $encode = { param($Text) [Net.WebUtility]::HtmlEncode([string]$Text) }
 $cards = foreach ($key in @('RegistrationUsers','PhoneRegistrationUsers','PhonePreferredUsers','ObservedPhoneUsers')) {
@@ -244,15 +293,15 @@ $html = @"
 <style>body{font:16px/1.6 system-ui,sans-serif;background:#f3f6fb;color:#152842;margin:0}main{max-width:1050px;margin:auto;padding:40px 24px}h1{line-height:1.15;font-size:38px}small{color:#53677e}.cards{display:flex;flex-wrap:wrap;gap:14px}.card{background:white;border:1px solid #d6e0ed;border-radius:12px;padding:20px;flex:1;min-width:190px}.card strong{display:block;color:#1264a3;font-size:38px}.card span{font-size:13px;overflow-wrap:anywhere}.note{border-left:4px solid #d78a22;background:#fff7e8;padding:18px}code{overflow-wrap:anywhere}a{color:#1264a3}</style></head><body><main>
 <small>AZURE 365 ADDICT / PRIVATE OPERATIONAL REPORT</small><h1>SMS &amp; Voice<br>Migration review</h1>
 <p>Generated UTC: $(& $encode $summary.GeneratedUtc)</p><div class="cards">$($cards -join '')</div>
-<h2>Coverage</h2><p>Sign-in collection: <strong>$(& $encode $usageStatus)</strong>.<br>Requested UTC window: $windowStart to $windowEnd.<br>Interactive records processed: $processedSignIns. Without authentication details: $missingDetails. Without user ID: $missingUserId. Non-interactive records skipped: $nonInteractiveSkipped.</p>
+<h2>Coverage</h2><p>Sign-in collection: <strong>$(& $encode $usageStatus)</strong>.<br>Requested UTC window: $windowStart to $windowEnd.<br>Interactive records processed: $processedSignIns. Without authentication details: $missingDetails. Without user ID: $missingUserId. Non-interactive records skipped: $nonInteractiveSkipped. Duplicate records skipped: $duplicatesSkipped.</p>
 <p class="note">Review queue only. A registered phone is not proof of SMS/voice use. No observed use is not proof of readiness. Passwordless capability is not a phishing-resistance certificate. The optional usage data comes from Graph beta.</p>
-<h2>Use the results</h2><p>Open <code>Users.csv</code> locally and start with priorities 1 and 2. Confirm policy scope, working alternatives and each user's applicable deadline before contacting users or changing policy. <code>Summary.json</code> records coverage and limitations.</p>
+<h2>Use the results</h2><p>Open the matching <code>$prefix-Users.csv</code> locally and start with priorities 1 and 2. Confirm policy scope, working alternatives and each user's applicable deadline before contacting users or changing policy. The matching <code>$prefix-Summary.json</code> records coverage and limitations.</p>
 <p>$(& $encode $summary.Scope)</p><p>$(& $encode $summary.Limitations)</p>
 <h2>Retirement reference</h2><p>Microsoft-provided SMS/voice delivery: 1 February 2027 for most users; 1 July 2027 for Global Administrators and external users. Internal guests remain in the February group. This report does not determine membership of these exceptions.</p>
 <p>Guidance reviewed 7 December 2026. Recheck <a href="https://learn.microsoft.com/entra/identity/authentication/concept-sms-voice-retirement">Microsoft's current retirement guidance</a> before acting.</p>
 <p><strong>Keep Users.csv private:</strong> it contains user identifiers. Do not upload tenant output to a public repository. This HTML contains aggregate counts only.</p>
 </main></body></html>
 "@
-$htmlPath = Join-Path $folder 'Overview.html'
+$htmlPath = Join-Path $folder ($prefix + '-Overview.html')
 [IO.File]::WriteAllText($htmlPath, $html, (New-Object Text.UTF8Encoding($false)))
 [pscustomobject]@{ ReportDirectory=$folder; UsersCsv=$csvPath; OverviewHtml=$htmlPath; SummaryJson=$jsonPath; UsageCoverage=$usageStatus }
