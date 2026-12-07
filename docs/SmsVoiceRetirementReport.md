@@ -1,6 +1,6 @@
 # Entra ID SMS and Voice migration report
 
-Version 1.0.0. Guidance reviewed 7 December 2026.
+Version 1.0.1. Guidance reviewed 7 December 2026.
 
 The script produces a migration **review queue**, combining registered phone
 methods, phone MFA preferences and optional observed successful phone steps.
@@ -89,7 +89,15 @@ SMS/voice use case or a statement that all other MFA methods are being removed.
 Offline tests passed in Windows PowerShell 5.1 and PowerShell 7. They cover
 pagination, empty data, missing fields, registration versus observed use,
 failed/token-satisfied steps, ID-based joins, CSV formula protection, private
-aggregate HTML, API failures and rejected pagination hosts.
+aggregate HTML, API failures, rejected pagination hosts and the date-only sign-in
+query contract. A non-interactive record injected between pages is excluded.
+
+Version 1.0.1 fixes the first tenant pilot's `Unsupported Query` response by
+using the documented date-range request without `$select` or an `isInteractive`
+server-side filter. The API returns interactive sign-ins by default; an explicit
+false `isInteractive` value is also excluded locally. The source of this API
+contract is https://learn.microsoft.com/graph/api/signin-list?view=graph-rest-beta.
+The corrected request still needs confirmation against a live tenant.
 
 ```powershell
 .\tests\Test-SmsVoiceRetirementReport.ps1
