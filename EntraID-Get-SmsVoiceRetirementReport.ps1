@@ -24,7 +24,7 @@ interactive authentication uses process-scoped context and AuditLog.Read.All.
 .EXAMPLE
 .\EntraID-Get-SmsVoiceRetirementReport.ps1 -IncludeSignIns -Days 7 -OutputDirectory .\PrivateReports
 .NOTES
-Version: 1.0.0. Retirement guidance reviewed 2026-12-07.
+Version: 1.0.1. Retirement guidance reviewed 2026-12-07.
 Tested with simulated Graph responses; validate against a pilot tenant before use.
 No policy, group, user or authentication-method changes are made.
 .LINK
@@ -105,13 +105,21 @@ $usage = @{}
 $processedSignIns = 0
 $missingDetails = 0
 $missingUserId = 0
+$nonInteractiveSkipped = 0
 $usageStatus = 'NotRequested'
 if ($IncludeSignIns) {
     Write-Warning 'Sign-in authentication details use Microsoft Graph BETA. They can change and are not a production-stable API contract.'
-    $filter = "createdDateTime ge $windowStart and createdDateTime le $windowEnd and isInteractive eq true"
-    $uri = 'https://graph.microsoft.com/beta/auditLogs/signIns?$filter=' + [uri]::EscapeDataString($filter) + '&$top=1000&$select=id,userId,userPrincipalName,userDisplayName,createdDateTime,authenticationDetails,isInteractive'
+    # Use the documented date-range request. The endpoint returns interactive
+    # sign-ins by default; do not combine this with $select/isInteractive filters.
+    # Full responses stay in memory; only the declared CSV fields are exported.
+    $filter = "createdDateTime ge $windowStart and createdDateTime le $windowEnd"
+    $uri = 'https://graph.microsoft.com/beta/auditLogs/signIns?$filter=' + [uri]::EscapeDataString($filter) + '&$top=1000'
     Get-ReportGraphPage $uri | ForEach-Object {
         $event = $_
+        if ((Get-ReportProperty $event 'isInteractive') -eq $false) {
+            $nonInteractiveSkipped++
+            return # Skip this ForEach-Object input record, not the remaining pages.
+        }
         $processedSignIns++
         $details = @(Get-ReportProperty $event 'authenticationDetails' @())
         if ($details.Count -eq 0) { $missingDetails++ }
@@ -204,7 +212,7 @@ $rows = @(
 ) | Sort-Object ReviewPriority, UserPrincipalName
 $rows = @($rows | Where-Object { $null -ne $_ })
 $summary = [ordered]@{
-    ScriptVersion = '1.0.0'; GeneratedUtc = $snapshot.ToString('o')
+    ScriptVersion = '1.0.1'; GeneratedUtc = $snapshot.ToString('o')
     RegistrationApi = 'v1.0'; SignInApi = $(if ($IncludeSignIns) { 'beta' } else { 'NotRequested' })
     UsageCoverage = $usageStatus; RequestedWindowStartUtc = $windowStart; RequestedWindowEndUtc = $windowEnd
     RegistrationUsers = $users.Count; OutputUsers = $rows.Count
@@ -212,6 +220,7 @@ $summary = [ordered]@{
     PhonePreferredUsers = @($rows | Where-Object PreferredMfaIsPhone).Count
     ObservedPhoneUsers = $(if ($IncludeSignIns) { @($rows | Where-Object { $_.Evidence -eq 'ObservedPhoneStep' }).Count } else { $null })
     SignInRecordsProcessed = $processedSignIns; RecordsWithoutAuthenticationDetails = $missingDetails; RecordsWithoutUserId = $missingUserId
+    NonInteractiveRecordsSkipped = $nonInteractiveSkipped
     Scope = 'Public cloud, available enabled-user registration records and optional interactive sign-in steps. No effective policy, role-exception, SSPR, provider or CA analysis.'
     Limitations = 'No phone signal is not proof of readiness. Passwordless capability is not proof of phishing resistance. Disabled/deleted users can be missing. Retention and reporting delay apply. No per-user retirement deadline is calculated.'
     Validation = 'Tested with synthetic responses only; tenant validation required.'
@@ -235,7 +244,7 @@ $html = @"
 <style>body{font:16px/1.6 system-ui,sans-serif;background:#f3f6fb;color:#152842;margin:0}main{max-width:1050px;margin:auto;padding:40px 24px}h1{line-height:1.15;font-size:38px}small{color:#53677e}.cards{display:flex;flex-wrap:wrap;gap:14px}.card{background:white;border:1px solid #d6e0ed;border-radius:12px;padding:20px;flex:1;min-width:190px}.card strong{display:block;color:#1264a3;font-size:38px}.card span{font-size:13px;overflow-wrap:anywhere}.note{border-left:4px solid #d78a22;background:#fff7e8;padding:18px}code{overflow-wrap:anywhere}a{color:#1264a3}</style></head><body><main>
 <small>AZURE 365 ADDICT / PRIVATE OPERATIONAL REPORT</small><h1>SMS &amp; Voice<br>Migration review</h1>
 <p>Generated UTC: $(& $encode $summary.GeneratedUtc)</p><div class="cards">$($cards -join '')</div>
-<h2>Coverage</h2><p>Sign-in collection: <strong>$(& $encode $usageStatus)</strong>.<br>Requested UTC window: $windowStart to $windowEnd.<br>Records processed: $processedSignIns. Without authentication details: $missingDetails. Without user ID: $missingUserId.</p>
+<h2>Coverage</h2><p>Sign-in collection: <strong>$(& $encode $usageStatus)</strong>.<br>Requested UTC window: $windowStart to $windowEnd.<br>Interactive records processed: $processedSignIns. Without authentication details: $missingDetails. Without user ID: $missingUserId. Non-interactive records skipped: $nonInteractiveSkipped.</p>
 <p class="note">Review queue only. A registered phone is not proof of SMS/voice use. No observed use is not proof of readiness. Passwordless capability is not a phishing-resistance certificate. The optional usage data comes from Graph beta.</p>
 <h2>Use the results</h2><p>Open <code>Users.csv</code> locally and start with priorities 1 and 2. Confirm policy scope, working alternatives and each user's applicable deadline before contacting users or changing policy. <code>Summary.json</code> records coverage and limitations.</p>
 <p>$(& $encode $summary.Scope)</p><p>$(& $encode $summary.Limitations)</p>
