@@ -5,13 +5,14 @@ AuditLog.Read.All, an appropriate Entra reader role and P1/P2 reporting access.
 Action Needed = enabled account with SMS/Voice as its user-selected MFA default,
 or an enabled account missing registration data (manual review required).
 System-preferred MFA can override the user preference. This is not a usage report.
-Version 2.0.0. CSV is saved in the current folder; keep user data private.
+Version 2.0.1. CSV is saved in the current folder; keep user data private.
 #>
 $ErrorActionPreference = 'Stop'
 Import-Module Microsoft.Graph.Authentication -ErrorAction Stop
 Connect-MgGraph -Scopes 'User.Read.All','AuditLog.Read.All' -Environment Global -ContextScope Process -ClientTimeout 60 -NoWelcome | Out-Null
 
-function Get-GraphRows([string]$Path) {
+function Get-GraphRows([string]$Path, [string]$Activity) {
+    $count = 0; $pageNumber = 0
     do {
         # Validate pagination URLs; relative SDK requests preserve its environment.
         if ($Path -match '^https://') {
@@ -20,18 +21,18 @@ function Get-GraphRows([string]$Path) {
             $Path = $address.PathAndQuery
         }
         if (-not $Path.StartsWith('/v1.0/')) { throw 'Unexpected Graph API path.' }
+        Write-Progress -Id 1 -Activity $Activity -Status "Page $($pageNumber + 1) | $count records received" -PercentComplete -1
         $page = Invoke-MgGraphRequest -Method GET -Uri ([uri]::new($Path, [UriKind]::Relative)) -OutputType PSObject
-        Write-Host ('Read {0} records...' -f @($page.value).Count)
+        $count += @($page.value).Count; $pageNumber++
         $page.value
         $Path = $page.'@odata.nextLink'
     } while ($Path)
 }
 
-Write-Host 'Reading users...'
-$users = @(Get-GraphRows '/v1.0/users?$select=id,displayName,userPrincipalName,accountEnabled&$top=999')
-Write-Host 'Reading MFA registrations...'
+try {
+$users = @(Get-GraphRows '/v1.0/users?$select=id,displayName,userPrincipalName,accountEnabled&$top=999' '1/3 - Reading users')
 $mfaById = @{}
-Get-GraphRows '/v1.0/reports/authenticationMethods/userRegistrationDetails' | ForEach-Object { $mfaById[$_.id] = $_ }
+Get-GraphRows '/v1.0/reports/authenticationMethods/userRegistrationDetails' '2/3 - Reading MFA registrations' | ForEach-Object { $mfaById[$_.id] = $_ }
 
 $labels = @{
     sms='SMS'; voiceMobile='Voice'; voiceAlternateMobile='Voice'; voiceOffice='Voice'
@@ -46,7 +47,12 @@ $labels = @{
 function Get-Label([string]$Value) { if ($labels.ContainsKey($Value)) { $labels[$Value] } else { $Value } }
 function Csv-Text([string]$Value) { if ($Value -match '^[\s\x00-\x1f]*[=+@-]') { "'" + $Value } else { $Value } }
 
+$processed = 0
 $report = @($users | ForEach-Object {
+    $processed++
+    if ($processed % 100 -eq 0 -or $processed -eq 1 -or $processed -eq $users.Count) {
+        Write-Progress -Id 1 -Activity '3/3 - Building CSV report' -Status "$processed / $($users.Count) users" -PercentComplete ([int](100 * $processed / [math]::Max(1, $users.Count)))
+    }
     $user = $_
     if ($null -eq $user.accountEnabled) { throw 'Missing accountEnabled data. Check User.Read.All consent.' }
     $mfa = $mfaById[$user.id]
@@ -66,4 +72,5 @@ $file = Join-Path (Get-Location).ProviderPath ('SMS-Voice-Retirement-' + (Get-Da
 if (Test-Path -LiteralPath $file) { throw 'Report filename already exists. Run again to generate a new timestamp.' }
 if ($report.Count) { $report | Export-Csv -LiteralPath $file -NoTypeInformation -Encoding UTF8 }
 else { '"User","UPN","Account Enabled","Default MFA Method","All Registered Methods","Action Needed"' | Set-Content -LiteralPath $file -Encoding UTF8 }
+} finally { Write-Progress -Id 1 -Activity 'SMS/Voice report' -Completed }
 Write-Host ('Saved {0} users; Action Needed: {1}. File: {2}' -f $report.Count, @($report | Where-Object 'Action Needed').Count, $file)
