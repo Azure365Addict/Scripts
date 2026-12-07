@@ -5,7 +5,7 @@ AuditLog.Read.All, an appropriate Entra reader role and P1/P2 reporting access.
 Action Needed = enabled account with SMS/Voice as its user-selected MFA default,
 or an enabled account missing registration data (manual review required).
 System-preferred MFA can override the user preference. This is not a usage report.
-Version 2.0.1. CSV is saved in the current folder; keep user data private.
+Version 2.0.2. Semicolon CSV is saved in the current folder; keep user data private.
 #>
 $ErrorActionPreference = 'Stop'
 Import-Module Microsoft.Graph.Authentication -ErrorAction Stop
@@ -70,7 +70,7 @@ $report = @($users | ForEach-Object {
 
 $file = Join-Path (Get-Location).ProviderPath ('SMS-Voice-Retirement-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.csv')
 if (Test-Path -LiteralPath $file) { throw 'Report filename already exists. Run again to generate a new timestamp.' }
-if ($report.Count) { $report | Export-Csv -LiteralPath $file -NoTypeInformation -Encoding UTF8 }
-else { '"User","UPN","Account Enabled","Default MFA Method","All Registered Methods","Action Needed"' | Set-Content -LiteralPath $file -Encoding UTF8 }
+if ($report.Count) { $report | Export-Csv -LiteralPath $file -Delimiter ';' -NoTypeInformation -Encoding UTF8 }
+else { '"User";"UPN";"Account Enabled";"Default MFA Method";"All Registered Methods";"Action Needed"' | Set-Content -LiteralPath $file -Encoding UTF8 }
 } finally { Write-Progress -Id 1 -Activity 'SMS/Voice report' -Completed }
 Write-Host ('Saved {0} users; Action Needed: {1}. File: {2}' -f $report.Count, @($report | Where-Object 'Action Needed').Count, $file)
