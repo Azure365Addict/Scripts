@@ -1,0 +1,5 @@
+# Local article materials, backups and workflow state (may contain draft content).
+Blog-Automation/work/
+**/.automation/
+PrivateReports/
+tests/offline-output/
